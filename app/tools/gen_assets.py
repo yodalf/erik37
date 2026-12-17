@@ -38,13 +38,11 @@ FONTS = [
     ("F_HEAD12", "head", 12, UPPER),
     ("F_HEAD11", "head", 11, UPPER),
     ("F_HEAD9", "head", 9, UPPER),
-    ("F_TITLE34", "title", 34, " 37EIKR"),
     ("F_TEXT13", "text", 13, ASCII),
     ("F_TEXT12", "text", 12, ASCII),
     ("F_TEXT11", "text", 11, ASCII),
     ("F_ITAL11", "italic", 11, ASCII),
     ("F_ITAL10", "italic", 10, ASCII),
-    ("F_ITAL12", "italic", 12, ASCII),
     ("F_DYN17", "italic_b", 17, " fmp"),
 ]
 UNI = {"\x7f": "·", "\x80": "–"}
@@ -170,9 +168,15 @@ def strip_static(cv):
         cv.vline(i * SCR.COL_W, SCR.STRIP_Y + 8, 236, P["gold_deep"], 0.9, fade=10)
 
 
+# The FM-1 build with Bluetooth MIDI needs 25 KB of flash that the sound bank leaves no room for: the boot
+# animation is gone (app.h ERK_NO_BOOT: its code, its picture, the title font F_TITLE34 and its byline's
+# F_ITAL12). PLAIN is the lacquer's reflection band on the settings pages: 1.0 as ever, 0.0 without (5 KB less).
+PLAIN = 1.0
+
+
 def settings_static():
     cv = G.Canvas()
-    G.lacquer(cv)
+    G.lacquer(cv, strength=PLAIN)
     G.hairline(cv, 10, 230, SCR.RULE_Y, ornament=False)
     strip_static(cv)
     return cv
@@ -180,8 +184,7 @@ def settings_static():
 
 def boot_static():
     cv = G.Canvas()
-    G.lacquer(cv)
-    cv.glow(124, 78, 64, (34, 31, 28), 0.85)
+    G.lacquer(cv, strength=PLAIN)       # (and without the glow behind the name)
     return cv
 
 
@@ -231,7 +234,7 @@ def main():
         tops = ", ".join(str(string_top(i)) for i in range(37))
         f.write(f"static const uint8_t STRING_TOP[37] = {{{tops}}};\n")
         art = 0
-        for name, fn in (("ART_PLAY", play_static), ("ART_SET", settings_static), ("ART_BOOT", boot_static)):
+        for name, fn in (("ART_PLAY", play_static), ("ART_SET", settings_static)):   # (no ART_BOOT: ERK_NO_BOOT)
             src, n = pack_bg(name, fn())
             art += n
             f.write(src + "\n")

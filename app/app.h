@@ -6,6 +6,11 @@
 #include <stdint.h>
 #include "plat.h"
 
+#ifndef BOARD_SMK37
+#define BOARD_SMK37 0                   /* this tree builds for the FM-1 only (fm1-base without the SMK-37 board) */
+#endif
+#define ERK_NO_BOOT                      /* no boot animation (its code, picture and fonts went for Bluetooth MIDI's
+                                          * flash): the play screen at once */
 #define APP_NAME "ERIK37"
 #define APP_SPLASH_RGB RGB(201, 164, 92)
 #define APP_TAGLINE "a grand piano"
@@ -23,8 +28,8 @@ void app_overload(void);
 
 /* the store: the settings, the panel calibration (the platform's) and the user presets; the SMK-37 build puts them
  * in its own window (the stock VM, 0x9D000..0xAEFFF, by number: the numbers stay) */
-enum { OBJ_SETTINGS, OBJ_PANEL, OBJ_PRESETS, OBJ_NOBJ };
-#define APP_STORE_MAP {0xFC000u, 0xDC000u, 0xDE000u}
+enum { OBJ_SETTINGS, OBJ_PANEL, OBJ_PRESETS, OBJ_BLE, OBJ_NOBJ };   /* OBJ_BLE: the radio's address */
+#define APP_STORE_MAP {0xFC000u, 0xDC000u, 0xDE000u, 0xB0000u}
 #if !BOARD_SMK37
 #define APP_TOUCH                        /* the FM-1's keys: velocity (lib/touch.h) */
 #endif

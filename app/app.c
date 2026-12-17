@@ -224,7 +224,7 @@ static int touch(int v) { return touch_tab[v < 0 ? 0 : v > 127 ? 127 : v]; }
 
 static void midi_out(uint32_t st, uint32_t d1, uint32_t d2)
 {
-    plat_midi_send((st >> 4) | st << 8 | d1 << 16 | d2 << 24, TO_USB);
+    plat_midi_send((st >> 4) | st << 8 | d1 << 16 | d2 << 24, TO_USB | TO_BLE);   /* the cable and Bluetooth */
 }
 
 static void pedals_update(void)
@@ -482,6 +482,10 @@ static void slots_load(void)
 
 void app_init(void)
 {
+#if !BOARD_SMK37
+    plat_usb_audio_full(1);                   /* the sound over USB always at full level: MASTER is the speaker's,
+                                               * the headphones' and the line out's only (at 0, USB alone sounds) */
+#endif
     settings_load();
     slots_load();
     erk_bank_open(&bank, ERK_BANK);
@@ -558,7 +562,9 @@ void app_say(const char *a, const char *b)
 }
 
 #include "ui.c"
+#ifndef ERK_NO_BOOT
 #include "boot.c"
+#endif
 
 /* ---------------------------------------------------------------- the voices and the presets, chosen */
 static void sound_changed(void)              /* tone, room ... all at once: every page and the header again */
@@ -1358,14 +1364,21 @@ static void ui_setup(void)
         return;
     ui_ready = 1;
     draw_init();
+#ifndef ERK_NO_BOOT
     boot_init();
+#endif
 }
 
 void app_splash(void)
 {
     ui_setup();
+#ifdef ERK_NO_BOOT
+    art_load(&ART_PLAY);                      /* the play screen's background, until the first frame draws over it */
+    restore(0, SH);
+#else
     art_load(&ART_BOOT);
     boot_step(0);
+#endif
     flush();
 }
 
@@ -1385,16 +1398,21 @@ void app_ui_init(void)
         ui.slot_sel = set.pad - SLOT_PAD0 - 1;
     if (ui.state == ST_RUN)                   /* (after an update session: straight back) */
         return;
+#ifdef ERK_NO_BOOT
+    ui.state = ST_RUN;
+#else
     ui.state = ST_BOOT;
     ui.boot_t0 = plat_ms();
     ui.boot_frame = -1;
     art_load(&ART_BOOT);
+#endif
 }
 
 #define BOOT_MS 66u
 void app_frame(void)
 {
     input();
+#ifndef ERK_NO_BOOT
     if (ui.state == ST_BOOT) {
         uint32_t t = plat_ms() - ui.boot_t0;
         int f = (int)(t / BOOT_MS);
@@ -1412,6 +1430,7 @@ void app_frame(void)
             return;
         }
     }
+#endif
     draw_page();
 }
 
