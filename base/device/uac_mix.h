@@ -28,16 +28,27 @@ static inline void uac_mix(int32_t *o, uint32_t n, uint32_t gain, uint32_t maste
     (void)master, (void)play_q12;
 #endif
     {   /* the speaker and headphones: MASTER after the tap, slid frame by frame from the last block's gain to this
-         * one's (one gain a block stepped once a block while the pot turned: a zipper); the first block takes it */
-        static float last = -1.0f;
-        const float g = (float)gain * (1.0f / 4096.0f);
+         * one's (one gain a block stepped once a block while the pot turned: a zipper); the first block takes it.
+         * In integers, and nothing but zeros at MASTER 0 (Erik37's FM-1 Bluetooth build): the block is at full level
+         * until this has run, and in floats an FM-1 gave bursts of full-level noise on its speaker with MASTER at 0
+         * (the gain is then all that stands between the render and the speaker: if it is ever wrong for a block, a
+         * register an interrupt nested in the render did not keep, the block goes out as rendered). */
+        static int32_t last = -1;                   /* Q16, 0..65535 */
+        int32_t g = (int32_t)(gain << 4);           /* APP_GAIN's 0..4096 */
+        if (g > 65535)
+            g = 65535;
         if (full) {
-            const float g0 = last < 0.0f ? g : last, d = (g - g0) / (float)n;
+            const int32_t g0 = last < 0 ? g : last, dg = g - g0;
             uint32_t i;
-            for (i = 0; i < n; i++) {
-                const float gi = g0 + d * (float)(i + 1u);
-                o[2u * i] = (int32_t)((float)o[2u * i] * gi);
-                o[2u * i + 1u] = (int32_t)((float)o[2u * i + 1u] * gi);
+            if (g == 0 && g0 == 0) {
+                for (i = 0; i < 2u * n; i++)
+                    o[i] = 0;
+            } else {
+                for (i = 0; i < n; i++) {
+                    const int32_t gi = g0 + dg * (int32_t)(i + 1u) / (int32_t)n;
+                    o[2u * i] = ((o[2u * i] >> 8) * gi) >> 8;            /* (24-bit samples: 16 x 16 bits) */
+                    o[2u * i + 1u] = ((o[2u * i + 1u] >> 8) * gi) >> 8;
+                }
             }
         }
         last = g;                                   /* (not full too: the app's render was at it) */

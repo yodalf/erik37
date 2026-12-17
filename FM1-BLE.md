@@ -12,11 +12,11 @@ with the sound bank untouched. Not meant to be merged as it is (it is FM-1 only)
 - **Not touched:** the sound bank (392,199 B, byte for byte), the engine, the play and settings screens (the
   FM-1 screenshots still match the golden images).
 - **Also:** USB audio always at full level, MASTER for the speaker, headphones and line out only; and
-  `audio_aside` / `audio_ahead`, which that needs (see "A noise worth knowing about").
+  a change to how MASTER is then put on for the speaker (see "A noise worth knowing about").
 - **The cost:** FM-1 only. That fm1-base has no SMK-37 board, so this is a variant of the FM-1 build, not a
   change the SMK-37 builds can take as it is.
 
-Result: image 572,128 B of 581,564 (9.4 KB spare), `.data+.bss` 85,400 B, pool 318,724 B, 65 KB of RAM free
+Result: image 572,176 B of 581,564 (9.4 KB spare), `.data+.bss` 85,400 B, pool 318,724 B, 65 KB of RAM free
 (`ram_layout = "packed"`).
 
 ## Building
@@ -24,12 +24,12 @@ Result: image 572,128 B of 581,564 (9.4 KB spare), `.data+.bss` 85,400 B, pool 3
     git clone -b fm1-ble-midi https://github.com/yodalf/erik37
     cd erik37 && python3 base/tools/build.py app        # the toolchain as base/README.md has it
 
-The package is `app/build/erik37.fwsc`, identity `FM-1_48019300`; built twice on separate trees it came out bit for
-bit the same (sha256 9a758221bf02b5fe5ec34ba07eb6cf522d7c860b7a58e501fd260badaf338eee). `./build.sh` is as it was
+The package is `app/build/erik37.fwsc`, identity `FM-1_48019300` (sha256
+b4154e7aa07f16395b68a0e26cbb95406594176798bb198046fb654030eb43b9; the build is reproducible). `./build.sh` is as it was
 and still names the SMK-37 builds, which this branch cannot make.
 
-The branch is two commits on v1.3: `base/` replaced, then the changes to `app/` (four files, 44 lines added, 11
-removed) with this note.
+The branch is three commits on v1.3: `base/` replaced; the changes to `app/` (four files, 44 lines added, 11
+removed) with this note; the change to `base/device/uac_mix.h`.
 
 ## The changes, one by one
 
@@ -38,7 +38,8 @@ removed) with this note.
 | `base/` | fm1-base b4bdfc4 (felucca-bsp cfaa97f) in place of Erik37's base | its own Bluetooth stack: 45 KB of flash where JieLi's takes 124 |
 | `app/fm1.toml` | `ble = true`, `ble_stack = "own"` | Bluetooth MIDI |
 | `app/fm1.toml` | `font_trim = true`, `ram_layout = "packed"` | 17 KB of flash; the RAM as one budget |
-| `app/fm1.toml` | `audio_aside = true`, `audio_ahead = true` | below |
+| `app/fm1.toml` | `audio_aside = true`, `audio_ahead = true` | a late block never written into the half being played (below) |
+| `base/device/uac_mix.h` | MASTER after the USB tap in integers; zeros at MASTER 0 | below: the one change to fm1-base |
 | `app/fm1.toml` | `id_prefix = "FM-1_480193"` | an identity that is none of Erik37's own (`FM-1_48019300`) |
 | `app/app.h` | `BOARD_SMK37 0` if not defined | that base's build does not define it |
 | `app/app.h` | `OBJ_BLE`, at 0xB0000 in `APP_STORE_MAP` | the radio's address |
@@ -55,11 +56,19 @@ the next size. That fits too, with 7 KB spare.
 
 ## A noise worth knowing about
 
-With `plat_usb_audio_full(1)` and without `audio_aside`, the FM-1's speaker gave one burst of loud noise, about
-half a second, with MASTER at zero. No crash was recorded (`fm1_remote.py log`). The likely cause, from the code:
-in full mode the render is written into the DMA's half at full level and MASTER is put on afterwards, in place
-(`uac_mix`); a block that runs late is then played before MASTER is on it. With `audio_aside` the half is
-rendered aside and copied in whole. Not heard again in the few hours of use since: that is not proof.
+With `plat_usb_audio_full(1)`, the FM-1's speaker gave bursts of loud noise, about half a second each, with MASTER
+at zero: rarely on quiet music, often on dense music. No crash was recorded (`fm1_remote.py log`); after one, the log
+had `gap 000042C2 late 00000003` (TIMER5 held off 17 ms, three times) and the Bluetooth link had not dropped.
+
+In full mode the render is at full level, and the one thing between it and the speaker is the MASTER gain that
+`uac_mix` puts on afterwards, in floats, inside the audio interrupt.
+
+- `audio_aside` / `audio_ahead` did not stop it (the first guess: a late block played before MASTER was on it).
+  They are still on.
+- `base/device/uac_mix.h` is changed on this branch: that gain in integers (16 x 16 bits), and nothing but zeros
+  written when MASTER is at 0. No noise in the first use since; that is not proof, and why the float version let
+  sound through is not known (a guess: a register that an interrupt nested in the render did not keep).
+  fm1-base's `uac_mix_test` then differs by rounding in four checks (124,992 for 125,000).
 
 ## Tested
 
