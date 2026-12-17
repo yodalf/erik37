@@ -4,33 +4,19 @@
 /* Host test of the Felucca update loader (bsp/loader/ldr_core.c): a fake
  * host serves a package over the SysEx protocol, the "device" flash starts as
  * another package's flash.bin (as if that firmware were installed).
- *   ldr_test OLD.fwsc NEW.fwsc
- * The M-Vave SMK-37's build (cc -DBOARD_SMK37=1): its app area 0x4000-0x9CFFF, records only in the VM below BTIF
- * (0x9D000-0xBFFFF), the protected ranges (BTIF / USRTRIM 0xC0000-0xC1FFF, USR 0xF4000-0xFDFFF, key_mac 0xFF000-)
- * never touched, and another board's package (OTHER.fwsc) refused before anything is erased:
- *   ldr_test OLD.fwsc NEW.fwsc [OTHER.fwsc] */
+ *   ldr_test OLD.fwsc NEW.fwsc */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define FELUCCA_OTA_DRYRUN 0
-#if defined(BOARD_SMK37) && BOARD_SMK37
-#define FELUCCA_ID "ota-SMK-37 Pro_900"
-#define T_APP_HI 0x9D000u                        /* the app area's end, flash.bin's size */
-#define T_REC_HI 0xC0000u                        /* records below it, in the VM */
-#define T_RES 0xBFF00u                           /* the SMK-37's update record */
-#else
 #define FELUCCA_ID "ota-FM-1_900"
-#define T_APP_HI 0x93000u
-#define T_REC_HI 0xFC000u
-#define T_RES 0xE4F00u
-#endif
+#define FELUCCA_OTA_DRYRUN 0
 
 static uint8_t nor[0x100000], *logical;
 static size_t logical_len;
 static uint8_t rx[1024];
-static uint32_t rx_len, rx_full, now_ms, requests, erases, bad_range, record_cleared, f0_asked;
+static uint32_t rx_len, rx_full, now_ms, requests, erases, bad_range, record_cleared, f0_asked, w_lo, w_hi;
 
 static uint32_t pack7(const uint8_t *in, uint32_t n, uint8_t *out)
 {
@@ -95,10 +81,8 @@ static void ota_commit(const uint8_t *parm) { (void)parm; }
 static int ldr_fread(uint32_t off, void *p, uint32_t n) { memcpy(p, nor + off, n); return 0; }
 static int ldr_erase(uint32_t off)
 {
-    if (off < 0x4000u || off >= T_REC_HI || (off & 0xFFFu)) bad_range++;
-#if defined(BOARD_SMK37) && BOARD_SMK37
-    if (off >= 0xC0000u) { printf("ERASE AT OR ABOVE BTIF %#x\n", off); exit(1); }
-#endif
+    if (off < 0x4000u || off >= 0xFC000u || (off & 0xFFFu) || (off >= 0x97000u && off < 0xE0000u &&
+                                                               !(w_hi && off >= w_lo && off < w_hi))) bad_range++;
     if (off < 0x4000u) { printf("ERASE IN THE HEAD %#x\n", off); exit(1); }
     erases++;
     memset(nor + off, 0xFF, 0x1000);
@@ -108,12 +92,14 @@ static int ldr_prog(uint32_t off, const void *p, uint32_t n)
 {
     const uint8_t *s = p;
     uint32_t i;
-    if (off < 0x4000u || off + n > T_APP_HI || ((off & 0xFFu) + n) > 256u) bad_range++;
+    if (off < 0x4000u || ((off & 0xFFu) + n) > 256u ||
+        (off + n > 0x93000u && !(w_hi && off >= w_lo && off + n <= w_hi))) bad_range++;   /* (the app; the resources) */
     for (i = 0; i < n; i++) nor[off + i] &= s[i];
     return 0;
 }
 static void ldr_record_clear(void) { record_cleared++; }
 static void ldr_progress(uint32_t done, uint32_t total) { (void)done; (void)total; }
+static void ldr_res_window(uint32_t lo, uint32_t hi) { w_lo = lo; w_hi = hi; }
 #include "../bsp/loader/ldr_core.c"
 
 static uint8_t *load_logical(const char *path, size_t *len)
@@ -147,6 +133,19 @@ static uint32_t flash_off(const uint8_t *lg)        /* flash.bin offset in the l
     return 0;
 }
 
+/* the package's res.bin entry (fm1pkg_make.py --res): its offset, length and flash address; 0 when it has none */
+static uint32_t res_entry(const uint8_t *lg, uint32_t *size, uint32_t *base)
+{
+    uint8_t h[0x400];
+    uint32_t off;
+    memcpy(h, lg, sizeof h);
+    ota_jl_enc(h, 0x40);
+    for (off = 0; off < ota_rd16(h + 8); off++)
+        ota_jl_enc(h + 0x40 + off * 0x50u, 0x50);
+    ldr_res_entry(h, &off, size, base);
+    return off;
+}
+
 static int check(const char *what, int ok) { printf("%-56s %s\n", what, ok ? "ok" : "FAIL"); return ok ? 0 : 1; }
 
 int main(int argc, char **argv)
@@ -162,36 +161,27 @@ int main(int argc, char **argv)
     nfo = flash_off(logical);
     /* device: OLD installed, plus a valid update record at 0xE4F00 */
     memset(nor, 0xFF, sizeof nor);
-    memcpy(nor, old + ofo, T_APP_HI);
+    memcpy(nor, old + ofo, 0x93000);
     memcpy(head, nor, sizeof head);
-#if defined(BOARD_SMK37) && BOARD_SMK37
-    memset(nor + 0xC0000, 0x5A, 0x2000);             /* BTIF / USRTRIM: what must stay */
-    memset(nor + 0xF4000, 0xA5, 0xA000);             /* USR */
-    memset(nor + 0xFF000, 0x3C, 0x1000);             /* key_mac */
-#endif
     {
         uint8_t r[112] = {0};
         r[2] = 0x0D; r[3] = 0x5A; r[4] = 0x01; r[5] = 0x5A; r[6] = 0x41; r[7] = 0x54;
         ota_wr16(r, ota_crc16(r + 2, 78, 0));
-        memcpy(nor + T_RES, r, sizeof r);
+        memcpy(nor + 0xE4F00, r, sizeof r);
     }
     rc = ldr_session();
     printf("  rc %d, %u requests, %u sector erases\n", rc, requests, erases);
     bad += check("install completes", rc == 0);
-    bad += check("app area == the new package's flash.bin", !memcmp(nor + 0x4000, logical + nfo + 0x4000, T_APP_HI - 0x4000));
+    bad += check("app area == the new package's flash.bin", !memcmp(nor + 0x4000, logical + nfo + 0x4000, 0x93000 - 0x4000));
     bad += check("flash head [0, 0x4000) untouched", !memcmp(nor, head, sizeof head));
     bad += check("finish asked (0xF0000000)", f0_asked >= 1);
-    bad += check("update record cleared (RAM + flash)", record_cleared && nor[T_RES + 6u] == 0xFF);
-#if defined(BOARD_SMK37) && BOARD_SMK37
-    {
-        uint32_t i, kept = 1;
-        for (i = 0xC0000; i < 0xC2000; i++) kept &= nor[i] == 0x5A;
-        for (i = 0xF4000; i < 0xFE000; i++) kept &= nor[i] == 0xA5;
-        for (i = 0xFF000; i < 0x100000; i++) kept &= nor[i] == 0x3C;
-        bad += check("BTIF / USRTRIM, USR and key_mac untouched", kept);
-    }
-#endif
+    bad += check("update record cleared (RAM + flash)", record_cleared && nor[0xE4F06] == 0xFF);
     bad += check("no write outside the allowed windows", bad_range == 0);
+    {
+        uint32_t rs, rb, ro = res_entry(logical, &rs, &rb);
+        if (ro)
+            bad += check("its resource region written after the app", !memcmp(nor + rb, logical + ro, rs));
+    }
     /* same package again: nothing to erase */
     erases = 0; requests = 0;
     rc = ldr_session();
@@ -200,24 +190,12 @@ int main(int argc, char **argv)
     {
         uint8_t save = logical[nfo + 0x4000 + 5];
         logical[nfo + 0x4000 + 5] ^= 0x5A;           /* app area head no longer decrypts */
-        memcpy(nor, old + ofo, T_APP_HI);
+        memcpy(nor, old + ofo, 0x93000);
         erases = 0;
         rc = ldr_session();
         bad += check("foreign key / damaged app head refused, nothing erased", rc == -6 && erases == 0);
         logical[nfo + 0x4000 + 5] = save;
     }
-#if defined(BOARD_SMK37) && BOARD_SMK37
-    if (argc > 3) {                                  /* another board's package: refused before any erase */
-        size_t olen2;
-        uint8_t *other = load_logical(argv[3], &olen2), *mine = logical;
-        logical = other;
-        logical_len = olen2;
-        erases = 0;
-        rc = ldr_session();
-        bad += check("another board's package refused (-3), nothing erased", rc == -3 && erases == 0);
-        logical = mine;
-    }
-#endif
     printf("%s\n", bad ? "LOADER TEST FAILED" : "loader test passed");
     return bad != 0;
 }

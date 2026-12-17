@@ -1,18 +1,12 @@
 /* SPDX-License-Identifier: MPL-2.0
  * Copyright (C) 2026 Charles Vestal
- * Copyright (C) 2026 Leo Kuroshita (@kurogedelic), Hügelton Instruments
- * The M-Vave SMK-37's pad LEDs: Copyright (C) 2026 M. Geisler (genkigenki/makkuro) */
+ * Copyright (C) 2026 Leo Kuroshita (@kurogedelic), Hügelton Instruments */
 /* ST7789-class 240x240 panel on SPI1: PC9 CLK, PC10 DO, PC7 CS, PC8 D/C,
- * backlight PA2 active low (the SMK-37: PB6 CLK, PB7 DO, PC8 CS, PB5 D/C, and the
- * pad LEDs; boards/smk37/fm1_lcd_hw.h). Polled DMA transfers; every source buffer must be
+ * backlight PA2 active low. Polled DMA transfers; every source buffer must be
  * in RAM. A pixel transfer is left running (lcd_busy): the next LCD access, or
  * a write to its source buffer (lcd_sync), waits for it, so the main loop works
  * while the last strip of a frame goes out. */
 /* pins and SPI1: hal/fm1_lcd_hw.h */
-#if BOARD_SMK37 && !defined(LCD_BAUD)
-#define LCD_BAUD 4u                /* the SMK-37: 12 MHz, the stock firmware's rate on its panel and wiring (the FM-1's
-                                    * 60 MHz below is measured on the FM-1 only) */
-#endif
 #ifndef LCD_BAUD
 #define LCD_BAUD 0u                /* lsb/(BAUD+1): 0 = 60 MHz (~44 MHz effective, measured). Felucca's
                                     * 4 (12 MHz) took 23 ms for a 240x72 strip, longer than the panel's
@@ -23,6 +17,12 @@
 
 static uint8_t lcd_small[64];
 static uint8_t lcd_busy;           /* a lcd_data DMA may still run; CS is low */
+#if FM1B_MIRROR
+/* screen mirroring over USB (mirror.c): every blit and fill copied while a host watches */
+static uint8_t mirror_on;
+static void mirror_blit(uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint16_t *px);
+static void mirror_fill(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint16_t c);
+#endif
 
 static void lcd_spin(uint32_t n)
 {
@@ -30,8 +30,15 @@ static void lcd_spin(uint32_t n)
         ;
 }
 
+#if FM1B_SD
+static void sd_bus_release(void);  /* sd.c: a card transfer left open on SPI1 (disk mode's streams), ended */
+#endif
+
 static void lcd_sync(void)          /* finish the running transfer (before touching its buffer) */
 {
+#if FM1B_SD
+    sd_bus_release();              /* (every LCD access comes through here first: the bus is the panel's again) */
+#endif
     if (!lcd_busy)
         return;
     fm1_lcd_wait();
@@ -45,6 +52,9 @@ static void lcd_cmd(uint8_t c)
     fm1_lcd_send_cmd(c);
     fm1_lcd_wait();
     fm1_lcd_deselect();
+#if FM1B_SD
+    fm1_sd_park();                 /* D/C high: the SD card is selected now, its DO (this line) idles high */
+#endif
 }
 
 static void lcd_data(const void *p, uint32_t n)
@@ -85,6 +95,10 @@ static void lcd_fill(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint16_t c)
         w = 240u - x;
     if (y + h > 240u)
         h = 240u - y;
+#if FM1B_MIRROR
+    if (mirror_on)
+        mirror_fill(x, y, w, h, c);
+#endif
     lcd_sync();
     k = 240u / w * w;                       /* whole rows per transfer (narrow fills: one DMA) */
     for (i = 0; i < k; i++)
@@ -103,14 +117,15 @@ static void lcd_blit(uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint1
         return;
     lcd_window(x, y, x + w - 1u, y + h - 1u);
     lcd_data(px, w * h * 2u);
+#if FM1B_MIRROR
+    if (mirror_on)
+        mirror_blit(x, y, w, h, px);              /* (while the DMA sends it: both only read px) */
+#endif
 }
 
 /* ST7789V init: reset, then 16-bit colour, scan direction and IPS inversion;
  * voltage and gamma stay at the defaults. Format: cmd, n, n data bytes;
- * cmd 0x00 = wait (data byte: ~ms). The SMK-37's panel (also an ST7789V 240x240 IPS, the window at RAM 0,0 with
- * MADCTL 0x00) takes the same sequence: after SWRESET the datasheet's reset values stand for PORCTRL (B2h 0C 0C 00 33
- * 33), GCTRL (B7h 35), VCOMS (BBh 20), LCMCTRL (C0h 2C), VDVVRHEN (C2h 01 FF), VRHS (C3h 0B), VDVS (C4h 20), FRCTRL2
- * (C6h 0F, 60 Hz), PWCTRL1 (D0h A4 A1) and the gamma curves (E0h / E1h). */
+ * cmd 0x00 = wait (data byte: ~ms). */
 static const uint8_t LCD_SEQ[] = {
     0x01, 0,                     /* SWRESET */
     0x00, 1, 150,
@@ -120,6 +135,22 @@ static const uint8_t LCD_SEQ[] = {
     0x36, 1, 0x00,               /* MADCTL: top-left origin, RGB order */
     0x21, 0,                     /* INVON: IPS panel */
     0x13, 0,                     /* NORON */
+#if FM1B_LCD_PANEL
+    /* The M-VAVE FM-1 panel's own setup (fm1.toml lcd_panel = true), the ST7789V datasheet's registers at the values the
+     * panel is driven with: without them VCOMS stays at the reset value 0x20 (the panel wants 0x18), GCTRL 0x35 (0x56),
+     * VRHS 0x0B (0x1F) and the gamma at its default (a VCOM off the panel's value shows as flicker). */
+    0xB2, 5, 0x0C, 0x0C, 0x0C, 0x00, 0x33,   /* PORCTRL: porch */
+    0xB7, 1, 0x56,                           /* GCTRL: VGH / VGL */
+    0xBB, 1, 0x18,                           /* VCOMS */
+    0xC0, 1, 0x2C,                           /* LCMCTRL */
+    0xC2, 1, 0x01,                           /* VDVVRHEN */
+    0xC3, 1, 0x1F,                           /* VRHS */
+    0xC4, 1, 0x20,                           /* VDVS */
+    0xC6, 1, 0x0F,                           /* FRCTRL2: 60 Hz */
+    0xD0, 2, 0xA6, 0xA1,                     /* PWCTRL1 */
+    0xE0, 14, 0xD0, 0x0D, 0x14, 0x0B, 0x0B, 0x07, 0x3A, 0x44, 0x50, 0x08, 0x13, 0x13, 0x2D, 0x32,   /* PVGAMCTRL */
+    0xE1, 14, 0xD0, 0x0D, 0x14, 0x0B, 0x0B, 0x07, 0x3A, 0x44, 0x50, 0x08, 0x13, 0x13, 0x2D, 0x32,   /* NVGAMCTRL */
+#endif
 };
 
 static void lcd_init(void)
@@ -142,43 +173,3 @@ static void lcd_init(void)
     lcd_fill(0, 0, 240, 240, 0);
     lcd_cmd(0x29);
 }
-
-#if BOARD_SMK37
-/* The SMK-37's 16 RGB pads: WS2812-class LEDs on SPI1 group B (PC10), one SPI byte per LED bit (0xF0 = 1, 0xC0 = 0,
- * MSB first, GRB), 250 zero bytes of reset first (~300 us: a shorter reset lets a glitch at the pin switch count as a
- * first bit, and the chain shifts by one). The frame goes out between LCD transfers (LCD CS high), blocking for
- * ~0.8 ms; padled_flush() sends only when a colour changed. */
-#define PADLED_N 16u
-#define PADLED_LATCH 250u
-static uint8_t padled_buf[PADLED_LATCH + PADLED_N * 24u];
-static uint32_t padled_rgb[PADLED_N];
-static uint8_t padled_dirty = 1;
-/* hardware pad (0..7 top row, 8..15 bottom row, left to right) -> its place in the chain */
-static const uint8_t PADLED_SLOT[PADLED_N] = {0, 15, 14, 13, 12, 11, 10, 9, 1, 2, 3, 4, 5, 6, 7, 8};
-
-static void padled_set(uint32_t pad, uint8_t r, uint8_t g, uint8_t b)
-{
-    uint32_t c = (uint32_t)g << 16 | (uint32_t)r << 8 | b;
-    if (pad < PADLED_N && padled_rgb[pad] != c) {
-        padled_rgb[pad] = c;
-        padled_dirty = 1;
-    }
-}
-
-static void padled_flush(void)
-{
-    uint32_t p, i;
-    if (!padled_dirty)
-        return;
-    padled_dirty = 0;
-    for (p = 0; p < PADLED_N; p++) {
-        uint8_t *o = padled_buf + PADLED_LATCH + PADLED_SLOT[p] * 24u;
-        for (i = 0; i < 24u; i++)
-            o[i] = (padled_rgb[p] >> (23u - i)) & 1u ? 0xF0u : 0xC0u;
-    }
-    lcd_sync();
-    fm1_padled_send(padled_buf, sizeof padled_buf);
-    fm1_lcd_wait();
-    fm1_padled_done();
-}
-#endif

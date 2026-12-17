@@ -11,14 +11,15 @@
              app area 0x4000..: app_area_head, app.bin, the SDK cfg_tool.bin and
              eq_cfg_hw.bin, the region descriptors; SFC-encrypted with the chip key
   ota.bin    the Felucca update loader (firmware/loader)
+  res.bin    with --res: the app's resource region (device/res.c: its commit record, then the payload), padded to
+             whole sectors, an entry of type 101 (as Melodee's) with the region's flash address at byte 0x14; the
+             update loader writes it after the app (felucca-bsp loader/ldr_core.c ldr_res), so an install by any
+             host that serves the package brings it
 
-The SDK files come from the JieLi AC79 SDK (AC79_SDK, or --sdk).
+The SDK files come from the JieLi AC79 SDK (AC79_SDK, or --sdk; else .toolchain/ac79-sdk, tools/setup_toolchain.sh's).
 All integrity checks in the format are CRC16 (poly 0x1021, init 0).
 
-  fm1pkg_make.py APP.bin OTA.bin OUT.fwsc [--board fm1|smk37] [--product FM-1_9XY] [--sdk DIR]
-
---board smk37 (the M-Vave SMK-37: the same AC791N, SPL and update loader) selects the SMK-37's flash layout: the app
-area up to 0x9D000 (its stock PRCT), its app slot and its stock region table (VM, BTIF, USRTRIM, USRFLASH, USR).
+  fm1pkg_make.py APP.bin OTA.bin OUT.fwsc [--product FM-1_9XY] [--sdk DIR] [--res RES.bin --res-base ADDR]
 """
 import argparse
 import os
@@ -27,39 +28,13 @@ from pathlib import Path
 
 APP_SLOT = 0x8DFBC
 FLASH_SIZE = 0x93000
-BOARD = "fm1"
-# the region descriptors after app.bin / cfg_tool.bin: (offset, size, flags, resvd, index, name16 or name). The offsets
-# are absolute flash offsets; the bytes after the names are SDK packer fields (VM size, "CODE", "AUTO")
-REGIONS = {
-    "fm1": [(0x93000, 352256, 0x12, 0x80, 0, bytes.fromhex("564d00ffffffffffffffffff00800000")),     # VM
-            (0, None, 0x92, 0x82, 0, bytes.fromhex("5052435400ffffffffffffff434f4445")),         # PRCT = FLASH_SIZE
-            (0xE9000, 0x1000, 0x92, 0x80, 0, bytes.fromhex("4254494600ffffffffffffff4155544f")),  # BTIF
-            (0xEA000, 0x12000, 0x92, 0x81, 1, "USR")],
-    # the SMK-37 (stock v016), as the stock package's region table
-    "smk37": [(0x9D000, 0x23000, 0x12, 0x81, 0, bytes.fromhex("564d00ffffffffffffffffff00800000")),    # VM
-              (0, None, 0x92, 0x82, 0, bytes.fromhex("5052435400ffffffffffffff434f4445")),        # PRCT = FLASH_SIZE
-              (0xC0000, 0x1000, 0x92, 0x82, 0, bytes.fromhex("4254494600ffffffffffffff4155544f")), # BTIF
-              (0xC1000, 0x1000, 0x92, 0x81, 0, bytes.fromhex("5553525452494d00ffffffffffffffff")), # USRTRIM
-              (0xC2000, 0x29000, 0x92, 0x81, 0, bytes.fromhex("555352464c41534800ffffffffffffff")), # USRFLASH
-              (0xF4000, 0xA000, 0x92, 0x81, 1, "USR")],
-}
-# per board: (FLASH_SIZE = PRCT = the end of what the update loader writes, APP_SLOT)
-BOARDS = {"fm1": (0x93000, 0x8DFBC), "smk37": (0x9D000, 0x97400)}
-
-
-def set_board(board):
-    """the flash layout of a board: "fm1" (the default) or "smk37" """
-    global BOARD, FLASH_SIZE, APP_SLOT
-    if board not in BOARDS:
-        raise SystemExit(f"fm1pkg_make: unknown board {board!r} (fm1, smk37)")
-    BOARD = board
-    FLASH_SIZE, APP_SLOT = BOARDS[board]
-
 KEY = 0x980F
 # flash header: JieLi SDK defaults (burner_size 544, VID "0.01", flash_size 0xFF000,
 # fs_ver 0x10, PID "AC791N_STORY"), plain, without its CRC
 FLASH_HDR = bytes.fromhex("20022f104cc900f00f001010a4ff4e5d0b41e0cd781dc856417fb367cf9f")
 UFW_CHIP = b"AC791N"
+RES_TYPE = 101                                       # res.bin (felucca-bsp loader/ldr_core.c LDR_RES_TYPE)
+RES_AT = 0x14                                        # its entry: the region's flash address (LDR_RES_AT)
 SDK = None
 
 
@@ -122,12 +97,16 @@ def key_blob(key):
 
 
 def sdk_file(rel):
-    root = Path(SDK or os.environ.get("AC79_SDK", ""))
-    path = root / "cpu" / "wl82" / "tools" / rel
-    try:
-        return path.read_bytes()
-    except OSError as e:
-        raise SystemExit(f"fm1pkg_make: {path}: {e.strerror}. Set AC79_SDK to a JieLi AC79 SDK checkout.")
+    """--sdk or AC79_SDK, else the three files tools/setup_toolchain.sh checked out into .toolchain/ac79-sdk"""
+    given = SDK or os.environ.get("AC79_SDK")
+    roots = [Path(given)] if given else [Path(__file__).resolve().parents[1] / ".toolchain" / "ac79-sdk",
+                                         Path.home() / "fw-AC79_AIoT_SDK"]
+    for root in roots:
+        path = root / "cpu" / "wl82" / "tools" / rel
+        if path.exists():
+            return path.read_bytes()
+    raise SystemExit(f"fm1pkg_make: no {rel} in {', '.join(str(r) for r in roots)}: set AC79_SDK to a JieLi AC79 SDK "
+                     "checkout, or run tools/setup_toolchain.sh")
 
 
 def flash_image(app, key):
@@ -140,7 +119,12 @@ def flash_image(app, key):
     spl_off = 0xA0
     isd_off = spl_off + len(spl)
     assert isd_off + len(isd) <= 0x4000
-    f[spl_off:spl_off + len(spl)] = spl
+    # the SPL as an FM-1's flash holds it: its 16-byte container header ENC 0xFFFF, the rest ENC 0xFFFF again (the
+    # entry's CRC stays the plain file's); felucca-bsp chip/ota.c refuses a writer whose boot area is not so
+    spl_enc = bytearray(spl)
+    enc(spl_enc, 0, 16)
+    enc(spl_enc, 16, len(spl) - 16)
+    f[spl_off:spl_off + len(spl)] = spl_enc
     f[isd_off:isd_off + len(isd)] = isd
     top = (entry(crc16(spl), spl_off, len(spl), 0x00, 0x00, 0, "uboot.boot") +
            entry(crc16(isd), isd_off, len(isd), 0x02, 0x80, 0, "isd_config.ini") +
@@ -161,9 +145,11 @@ def flash_image(app, key):
     area[0x120 + APP_SLOT:blk] = cfg_tool
     ents = [entry(crc16(app), 0x120, APP_SLOT, 0x82, 0xFF, 0, "app.bin"),
             entry(crc16(cfg_tool), 0x120 + APP_SLOT, len(cfg_tool), 0x82, 0xFF, 0, "cfg_tool.bin"),
-            # region descriptors (REGIONS)
-            *(entry(0xFFFF, o, FLASH_SIZE if sz is None else sz, fl, rs, ix, nm)
-              for o, sz, fl, rs, ix, nm in REGIONS[BOARD])]
+            # region descriptors; the bytes after the names are SDK packer fields (VM size, "CODE", "AUTO")
+            entry(0xFFFF, 0x93000, 352256, 0x12, 0x80, 0, bytes.fromhex("564d00ffffffffffffffffff00800000")),
+            entry(0xFFFF, 0, FLASH_SIZE, 0x92, 0x82, 0, bytes.fromhex("5052435400ffffffffffffff434f4445")),
+            entry(0xFFFF, 0xE9000, 0x1000, 0x92, 0x80, 0, bytes.fromhex("4254494600ffffffffffffff4155544f")),
+            entry(0xFFFF, 0xEA000, 0x12000, 0x92, 0x81, 1, "USR")]
     area[32:32 + len(b"".join(ents))] = b"".join(ents)
     area[0:32] = entry(crc16(area[32:blk]), 0x02000120, blk, 0x83, 0xFF, 0, "app_area_head")
     # nested cfg directory right after the block: SDK default EQ table
@@ -172,19 +158,26 @@ def flash_image(app, key):
     cfg = entry(crc16(cfg_body), 0x20, 0x20 + len(cfg_body), 0x83, 0xFF, 1, "cfg") + cfg_body
     region = bytearray(area + cfg)
     sfc(region, 0, len(region), 0, key)
-    if 0x4000 + len(region) > FLASH_SIZE:          # (the update loader writes up to FLASH_SIZE only)
-        raise SystemExit(f"app area too large: ends at 0x{0x4000 + len(region):x}, past 0x{FLASH_SIZE:x}")
     f[0x4000:0x4000 + len(region)] = region
     return bytes(f)
 
 
-def ufw(flash, ota, product):
+def ufw(flash, ota, product, res=None, res_base=0):
     files = [(0, "flash.bin", flash), (100, "ota.bin", ota)]
+    if res:                                          # the loader reads it a sector at a time
+        if res_base & 0xFFF or not 0x97000 <= res_base < 0xE0000:
+            raise SystemExit(f"res.bin at {res_base:#x}: whole sectors of the data area [0x97000, 0xE0000) only")
+        res = res + b"\xFF" * (-len(res) % 0x1000)
+        if res_base + len(res) > 0xE0000:
+            raise SystemExit(f"res.bin: {len(res):#x} B at {res_base:#x} go past the data area (0xE0000)")
+        files.append((RES_TYPE, "res.bin", res))
     off, ents, data = 0x400, [], bytearray()
     for i, (typ, name, d) in enumerate(files):
         off = (off + 0xFF) & ~0xFF
         e = bytearray(0x50)
         struct.pack_into("<HHHHIII", e, 0, typ, i, crc16(d), 0, off, len(d), (len(d) + 31) & ~31)
+        if typ == RES_TYPE:
+            struct.pack_into("<I", e, RES_AT, res_base)
         e[0x40:0x40 + len(name)] = name.encode()
         ents.append((e, off, d))
         off += len(d)
@@ -223,16 +216,18 @@ def main():
     ap.add_argument("app", type=Path)
     ap.add_argument("ota", type=Path)
     ap.add_argument("out", type=Path)
-    ap.add_argument("--board", choices=sorted(BOARDS), default="fm1")
-    ap.add_argument("--product", help="package identity (default: FM-1_900; smk37: SMK-37 Pro_900)")
+    ap.add_argument("--product", default="FM-1_900")
     ap.add_argument("--key", type=lambda s: int(s, 0), default=KEY)
     ap.add_argument("--sdk", type=Path, help="JieLi AC79 SDK checkout (default: $AC79_SDK)")
+    ap.add_argument("--res", type=Path, help="the app's resource region (build/NAME-res.bin), for the loader to write")
+    ap.add_argument("--res-base", type=lambda s: int(s, 0), default=0, help="its flash address (app.h APP_RES_BASE)")
     a = ap.parse_args()
     global SDK
     SDK = a.sdk
-    set_board(a.board)
-    a.product = a.product or ("FM-1_900" if a.board == "fm1" else "SMK-37 Pro_900")
-    pkg = ufw(flash_image(a.app.read_bytes(), a.key), a.ota.read_bytes(), a.product)
+    if a.res and not a.res_base:
+        ap.error("--res needs --res-base (app.h APP_RES_BASE)")
+    pkg = ufw(flash_image(a.app.read_bytes(), a.key), a.ota.read_bytes(), a.product,
+              a.res.read_bytes() if a.res else None, a.res_base)
     a.out.write_bytes(pkg)
     print(f"package {a.out}: {len(pkg)} B, identity {a.product}, chip key {a.key:#06x}")
 

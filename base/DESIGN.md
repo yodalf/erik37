@@ -12,7 +12,7 @@ FoMni-1, X0X, CTL-1 and the other firmwares share today, made into one maintaine
 | --- | --- |
 | Leo Kuroshita's code from Felucca | his permission, recorded in hugelton/felucca-bsp#4; his name in `CREDITS.md` |
 | Charles Vestal's code (the firmwares' platform layer: X0X, FoMni and the rest) | his own |
-| keremimo's code | only what he has agreed to on the record (felucca-bsp#3; the second-core start once its PR has his comment) |
+| keremimo's code | only what he has agreed to on the record (felucca-bsp#3; the second-core start once its PR has his comment; Melodee's code, 2026-10-31: LICENSING.md) |
 
 Nothing else goes in: no code by other Felucca contributors, no GPL code from anywhere. Every imported file's history
 is checked first (its authors in git and, for files from Felucca, Felucca's README credits). Third-party material keeps its
@@ -47,10 +47,10 @@ groups it needs, and only those are compiled in.
 | core | `plat_ms`, `plat_buttons`, `plat_keys`, `plat_enc`, `plat_master`, `plat_leds`, `plat_glow`, `plat_play_red`, `plat_keys_dim`, `plat_store_load/save`, `plat_cpu_pct`, `plat_xruns` | all |
 | MIDI | `plat_midi_in` (USB or TRS), `plat_midi_out`, `plat_midi3`, `plat_sysex`, `plat_midi_out_room`, `plat_midi_out_link`, `plat_midi_dropped`, SysEx in (`plat_sysex_get/done/send`) | all; the extras by some |
 | storage extras | `plat_store_load_prev`, `plat_store_head`, raw sectors (`plat_gal_*`) | X0X, SPH-16, XY-1, Polly, Mocky |
-| second core | `plat_cpu2_*` | X0X, NuSaw, SPH-16, XY-1 |
+| second core | `plat_cpu2_*`, `plat_core` (fm1.toml `cpu2 = true`; how to use it: [docs/SECOND-CORE.md](docs/SECOND-CORE.md)) | LOOM-8; X0X, NuSaw and SPH-16 on their own copies |
 | analog keys | `plat_analog_*`, `plat_cap_probe`, `plat_sense` | Velo, MONK-1, CTL-1 |
 | profiling | `plat_cycles*`, `plat_stalls*`, `plat_cpu_peak_pct`, `plat_irq_stack_*`, `plat_ticks24` | X0X, SPH-16, XY-1 |
-| power | `plat_battery`, `plat_vdc14_mv`, `plat_sysvdd_mv` | X0X, SPH-16, NuSaw, XY-1 |
+| power | `plat_battery`, `plat_battery_raw`; the supply rails are fm1-base's own, set at boot, with no call ([docs/SECOND-CORE.md](docs/SECOND-CORE.md#the-supplies)) | X0X, SPH-16, NuSaw, LOOM-8 |
 | crash | `plat_last_crash` | X0X, SPH-16, NuSaw, XY-1 |
 | Bluetooth | `plat_ble_*` | CTL-1 |
 | concurrency | `plat_lock`, `plat_unlock`, `plat_yield`, `plat_idle` | CTL-1, Mocky |
@@ -70,6 +70,13 @@ sources, the optional groups, the fonts. It builds the app and the update loader
 hardware access outside the BSP and fm1-base's device files), and packs the `.fwsc` with felucca-bsp's `fm1pkg.py`.
 `tools/run_tests.sh` builds the host simulator and runs the app's scripted tests. The web pages (installer, emulator,
 backup) are generated from templates with the firmware's name and words file.
+
+The FM-1 tells its identity to the update handshake (felucca-bsp `chip/ota.c`, cmd 0x11). M-VAVE's M-UPGRADE 3.11
+takes `NAME_` and one to three digits only, so the plain handshake gets the name, `_` and the first three digits
+(`FM-1_11000100` -> `FM-1_110`); the handshake with the one-byte body 01 gets the whole identity. The installers
+(`tools/fm1_install.py`, `web/fm1ota.js`, the backup page) ask that way when the plain answer is `NAME_` and three
+digits, and keep the plain answer when nothing answers (M-VAVE's firmware, the loaders, older builds). The scheme is
+PERF-1's (deamonSLINKY/PERF-1), so its tools and ours read each other's firmwares.
 
 ## What fm1-base ships
 
