@@ -85,9 +85,11 @@ keeps only a line's first 39 characters, so what no longer goes onto the stack w
 second line (five numbers, 62 characters at their longest) is written the same way. Bounding the numbers alone
 would not do: the separators between them are written one by one and overran as well.
 
-- First fixed, and run on the FM-1 past the point where the noise used to start, with `char b[128]` (commit
-  6e3bddf, package sha256 459e3352...). The bounded version costs 308 B of flash and gives `ble_poll` its 160-byte
-  frame back (248 with the larger buffer).
+- Run on the FM-1 with the line past its 39 characters: left advertising until the first counter had four digits,
+  then played on the dense music that set the noise off. The log shows the line cut at 39
+  (`1598 1/0 44477/172 1:19 3831 i28471 o16`), every 10 s, and MASTER stayed where the knob was.
+- First fixed with `char b[128]` (commit 6e3bddf, package sha256 459e3352...), which also held on the FM-1. The
+  bounded version costs 308 B of flash and gives `ble_poll` its 160-byte frame back (248 with the larger buffer).
 - The bounded `own_diag_line` was run on a host under AddressSanitizer: the line above comes out as
   `1226 4/0 31604/157 3:19 3909 i11843 o10`, a short line unchanged, eleven numbers of ten digits inside the
   buffer; the old function, same values, is stopped for writing past `b`.
