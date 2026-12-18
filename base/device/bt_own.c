@@ -304,7 +304,13 @@ static void ble_start(void)
 #if BLE_DIAG
 static void own_diag_line(void)                   /* the link layer's counters, a line on the log */
 {
-    char b[40], *q = b;
+    char b[128], *q = b;                          /* eleven numbers of up to ten digits, their separators, the end: 124.
+                                                   * (At 40 the line ran past its end once the counters had grown, about
+                                                   * 5 digits of packets: "1226 4/0 31604/157 3:19 3909 i11843 o102 0" is
+                                                   * 43. The bytes past the end fell on ble_poll's saved r4, the main
+                                                   * loop's smoothed MASTER pot in Erik37's FM-1 build: every 10 s MASTER
+                                                   * jumped to the line's last characters read as a number, full level on
+                                                   * the speaker with the knob at 0. shim_log keeps the first 39.) */
     q = put_dec(q, ble_dg.adv_events);
     *q++ = ' ';
     q = put_dec(q, ble_dg.cind_ok);

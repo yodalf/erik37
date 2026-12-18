@@ -12,7 +12,8 @@ with the sound bank untouched. Not meant to be merged as it is (it is FM-1 only)
 - **Not touched:** the sound bank (392,199 B, byte for byte), the engine, the play and settings screens (the
   FM-1 screenshots still match the golden images).
 - **Also:** USB audio always at full level, MASTER for the speaker, headphones and line out only; and
-  a change to how MASTER is then put on for the speaker (see "A noise worth knowing about").
+  a fix to a buffer overflow in fm1-base's Bluetooth log that set MASTER to full now and then (see "A noise
+  worth knowing about").
 - **The cost:** FM-1 only. That fm1-base has no SMK-37 board, so this is a variant of the FM-1 build, not a
   change the SMK-37 builds can take as it is.
 
@@ -25,11 +26,11 @@ Result: image 572,176 B of 581,564 (9.4 KB spare), `.data+.bss` 85,400 B, pool 3
     cd erik37 && python3 base/tools/build.py app        # the toolchain as base/README.md has it
 
 The package is `app/build/erik37.fwsc`, identity `FM-1_48019300` (sha256
-b4154e7aa07f16395b68a0e26cbb95406594176798bb198046fb654030eb43b9; the build is reproducible). `./build.sh` is as it was
+459e3352c25d669552b595ca191f55070c201badd70bb38a8fff14f49966b43c; the build is reproducible). `./build.sh` is as it was
 and still names the SMK-37 builds, which this branch cannot make.
 
-The branch is three commits on v1.3: `base/` replaced; the changes to `app/` (four files, 44 lines added, 11
-removed) with this note; the change to `base/device/uac_mix.h`.
+The branch is four commits on v1.3: `base/` replaced; the changes to `app/` (four files, 44 lines added, 11
+removed) with this note; the change to `base/device/uac_mix.h`; the fix to `base/device/bt_own.c`.
 
 ## The changes, one by one
 
@@ -39,7 +40,8 @@ removed) with this note; the change to `base/device/uac_mix.h`.
 | `app/fm1.toml` | `ble = true`, `ble_stack = "own"` | Bluetooth MIDI |
 | `app/fm1.toml` | `font_trim = true`, `ram_layout = "packed"` | 17 KB of flash; the RAM as one budget |
 | `app/fm1.toml` | `audio_aside = true`, `audio_ahead = true` | a late block never written into the half being played (below) |
-| `base/device/uac_mix.h` | MASTER after the USB tap in integers; zeros at MASTER 0 | below: the one change to fm1-base |
+| `base/device/bt_own.c` | `own_diag_line`'s buffer 40 -> 128 bytes | below: the cause of the noise, a bug in fm1-base |
+| `base/device/uac_mix.h` | MASTER after the USB tap in integers; zeros at MASTER 0 | below: did not cure the noise; kept, it does no harm |
 | `app/fm1.toml` | `id_prefix = "FM-1_480193"` | an identity that is none of Erik37's own (`FM-1_48019300`) |
 | `app/app.h` | `BOARD_SMK37 0` if not defined | that base's build does not define it |
 | `app/app.h` | `OBJ_BLE`, at 0xB0000 in `APP_STORE_MAP` | the radio's address |
@@ -57,18 +59,37 @@ the next size. That fits too, with 7 KB spare.
 ## A noise worth knowing about
 
 With `plat_usb_audio_full(1)`, the FM-1's speaker gave bursts of loud noise, about half a second each, with MASTER
-at zero: rarely on quiet music, often on dense music. No crash was recorded (`fm1_remote.py log`); after one, the log
-had `gap 000042C2 late 00000003` (TIMER5 held off 17 ms, three times) and the Bluetooth link had not dropped.
+at zero: never at first, then every so often once a session had run a while, sooner on dense music. No crash was
+recorded (`fm1_remote.py log`).
 
-In full mode the render is at full level, and the one thing between it and the speaker is the MASTER gain that
-`uac_mix` puts on afterwards, in floats, inside the audio interrupt.
+**The cause** is a buffer overflow in fm1-base, in the own Bluetooth stack's log, and has nothing to do with the
+audio path:
 
-- `audio_aside` / `audio_ahead` did not stop it (the first guess: a late block played before MASTER was on it).
-  They are still on.
-- `base/device/uac_mix.h` is changed on this branch: that gain in integers (16 x 16 bits), and nothing but zeros
-  written when MASTER is at 0. No noise in the first use since; that is not proof, and why the float version let
-  sound through is not known (a guess: a register that an interrupt nested in the render did not keep).
-  fm1-base's `uac_mix_test` then differs by rounding in four checks (124,992 for 125,000).
+- `own_diag_line` (`base/device/bt_own.c`, `ble_diag` on, the default) writes the link layer's counters to the log
+  every 10 s, into `char b[40]`. The line grows with the counters: `1226 4/0 31604/157 3:19 3909 i11843 o102 0`
+  is 43 characters with its end. That takes about 30,000 received packets, a few minutes of dense music.
+- The function is inlined into `ble_poll`, and the bytes past the buffer fall on `ble_poll`'s saved `r4`. In this
+  build `r4` is where the main loop (`fm1_main`) keeps `knob`, the smoothed MASTER pot. So every 10 s MASTER
+  became the line's last characters read as a number, and was smoothed back down over the next passes.
+- Shown on the device with counters added to the log: the pot's readings 0 throughout, MASTER's position up to
+  689,932 (of 4,096). The values found, 0x2A1C and 0x2A1C30 after one smoothing step, are 0x3020 and 0x30203x
+  before it: the characters `" 0"` and `"9 0"`, the line's end.
+- In full mode that is heard at once, because MASTER is all that stands between the full-level render and the
+  speaker. Without `plat_usb_audio_full` the same overflow turns the volume up for a moment, which is easier to
+  miss. In another build the register holds something else, and the overflow spoils that instead.
+
+**The fix** on this branch: the buffer is 128 bytes (eleven numbers of up to ten digits, their separators and the
+end are 124). `shim_log` already keeps only a line's first 39 characters.
+
+What was tried before and was not the cause:
+
+- `audio_aside` / `audio_ahead` (the first guess: a late block played before MASTER was on it). Still on.
+- `base/device/uac_mix.h`: MASTER's gain in integers, zeros written at MASTER 0 (the second guess: a float
+  register lost to a nested interrupt). It only turned the noise into loud snatches of the music, the garbage gain
+  now clipped to full level. Kept: zeros at MASTER 0 do no harm. fm1-base's `uac_mix_test` differs by rounding in
+  four checks with it (124,992 for 125,000).
+- The pot's converter, the stacks (the interrupts' went 2 KB deep of 7.9) and the divide instruction under
+  interrupts (55 million checked divides, none wrong) were each measured on the device and are sound.
 
 ## Tested
 
