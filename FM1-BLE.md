@@ -17,7 +17,7 @@ with the sound bank untouched. Not meant to be merged as it is (it is FM-1 only)
 - **The cost:** FM-1 only. That fm1-base has no SMK-37 board, so this is a variant of the FM-1 build, not a
   change the SMK-37 builds can take as it is.
 
-Result: image 572,176 B of 581,564 (9.4 KB spare), `.data+.bss` 85,400 B, pool 318,724 B, 65 KB of RAM free
+Result: image 572,484 B of 581,564 (9.1 KB spare), `.data+.bss` 85,400 B, pool 318,724 B, 65 KB of RAM free
 (`ram_layout = "packed"`).
 
 ## Building
@@ -26,11 +26,12 @@ Result: image 572,176 B of 581,564 (9.4 KB spare), `.data+.bss` 85,400 B, pool 3
     cd erik37 && python3 base/tools/build.py app        # the toolchain as base/README.md has it
 
 The package is `app/build/erik37.fwsc`, identity `FM-1_48019300` (sha256
-459e3352c25d669552b595ca191f55070c201badd70bb38a8fff14f49966b43c; the build is reproducible). `./build.sh` is as it was
+dc7e8c42aa25f7b3194d29cf6b556b0d3c23918e4653b429e9ca29664c6e671b; the build is reproducible). `./build.sh` is as it was
 and still names the SMK-37 builds, which this branch cannot make.
 
-The branch is four commits on v1.3: `base/` replaced; the changes to `app/` (four files, 44 lines added, 11
-removed) with this note; the change to `base/device/uac_mix.h`; the fix to `base/device/bt_own.c`.
+The branch is five commits on v1.3: `base/` replaced; the changes to `app/` (four files, 44 lines added, 11
+removed) with this note; the change to `base/device/uac_mix.h`; the fix to `base/device/bt_own.c`, first as a
+larger buffer, then as bounded writes.
 
 ## The changes, one by one
 
@@ -40,7 +41,7 @@ removed) with this note; the change to `base/device/uac_mix.h`; the fix to `base
 | `app/fm1.toml` | `ble = true`, `ble_stack = "own"` | Bluetooth MIDI |
 | `app/fm1.toml` | `font_trim = true`, `ram_layout = "packed"` | 17 KB of flash; the RAM as one budget |
 | `app/fm1.toml` | `audio_aside = true`, `audio_ahead = true` | a late block never written into the half being played (below) |
-| `base/device/bt_own.c` | `own_diag_line`'s buffer 40 -> 128 bytes | below: the cause of the noise, a bug in fm1-base |
+| `base/device/radio.c`, `base/device/bt_own.c` | `put_dec_n`, `put_c`: a number and a character never past the buffer's end; `own_diag_line` and `own_cal_log`'s second line written with them | below: the cause of the noise, a bug in fm1-base |
 | `base/device/uac_mix.h` | MASTER after the USB tap in integers; zeros at MASTER 0 | below: did not cure the noise; kept, it does no harm |
 | `app/fm1.toml` | `id_prefix = "FM-1_480193"` | an identity that is none of Erik37's own (`FM-1_48019300`) |
 | `app/app.h` | `BOARD_SMK37 0` if not defined | that base's build does not define it |
@@ -78,8 +79,20 @@ audio path:
   speaker. Without `plat_usb_audio_full` the same overflow turns the volume up for a moment, which is easier to
   miss. In another build the register holds something else, and the overflow spoils that instead.
 
-**The fix** on this branch: the buffer is 128 bytes (eleven numbers of up to ten digits, their separators and the
-end are 124). `shim_log` already keeps only a line's first 39 characters.
+**The fix** on this branch: the line is written with `put_dec_n` and `put_c` (`base/device/radio.c`), which stop
+at the buffer's end and keep the line ended. The buffer stays at 40 bytes and the log reads as before: `shim_log`
+keeps only a line's first 39 characters, so what no longer goes onto the stack was never shown. `own_cal_log`'s
+second line (five numbers, 62 characters at their longest) is written the same way. Bounding the numbers alone
+would not do: the separators between them are written one by one and overran as well.
+
+- First fixed, and run on the FM-1 past the point where the noise used to start, with `char b[128]` (commit
+  6e3bddf, package sha256 459e3352...). The bounded version costs 308 B of flash and gives `ble_poll` its 160-byte
+  frame back (248 with the larger buffer).
+- The bounded `own_diag_line` was run on a host under AddressSanitizer: the line above comes out as
+  `1226 4/0 31604/157 3:19 3909 i11843 o10`, a short line unchanged, eleven numbers of ten digits inside the
+  buffer; the old function, same values, is stopped for writing past `b`.
+- Reported to fm1-base with the patch: https://github.com/charlesvestal/fm1-base/issues/131. The other small log
+  buffers there fit with the values a device gives, and have no bound either.
 
 What was tried before and was not the cause:
 
